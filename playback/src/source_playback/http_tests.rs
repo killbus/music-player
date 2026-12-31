@@ -13,6 +13,32 @@ use tokio::{
 };
 
 const AUDIO: &[u8] = include_bytes!("../../tests/fixtures/tone-2s.mp3");
+const PCM_PREFIX_LIMIT: usize = 2_000_000 - 1;
+
+#[derive(Default)]
+struct PcmCapture {
+    // Diagnostic raw prefix only; the output writer keeps padding with silence.
+    prefix: Vec<u8>,
+    wire_bytes: u64,
+    nonzero_samples: u64,
+    sample_low_byte: Option<u8>,
+}
+
+impl PcmCapture {
+    fn record(&mut self, data: &[u8]) {
+        self.wire_bytes += data.len() as u64;
+        let retained = data.len().min(PCM_PREFIX_LIMIT.saturating_sub(self.prefix.len()));
+        self.prefix.extend_from_slice(&data[..retained]);
+        // TCP reads may split S16LE samples. Count signal across all drained
+        // bytes even when the bounded prefix is already full of silence.
+        for &byte in data {
+            match self.sample_low_byte.take() {
+                Some(low) => self.nonzero_samples += u64::from(low != 0 || byte != 0),
+                None => self.sample_low_byte = Some(byte),
+            }
+        }
+    }
+}
 
 async fn request(socket: &mut TcpStream) -> (String, String, String) {
     let mut bytes = Vec::new();
@@ -51,7 +77,22 @@ async fn request(socket: &mut TcpStream) -> (String, String, String) {
 
 #[tokio::test]
 async fn native_audio_reaches_pcm_with_auth_and_eof_retains_the_pinned_checkpoint() {
-    tokio::time::timeout(Duration::from_secs(30), async {
+    native_stream(Duration::ZERO, false).await;
+}
+
+#[tokio::test]
+async fn native_audio_decodes_after_more_than_fifteen_seconds_waiting_for_headers() {
+    native_stream(Duration::from_secs(16), false).await;
+}
+
+#[tokio::test]
+async fn stop_cancels_native_pending_headers_without_recovery_or_new_requests() {
+    native_stream(Duration::ZERO, true).await;
+}
+
+async fn native_stream(header_delay: Duration, stop_before_headers: bool) {
+    let deadline = Duration::from_secs(if header_delay.is_zero() { 30 } else { 45 });
+    tokio::time::timeout(deadline, async {
         let connection = sea_orm::Database::connect("sqlite::memory:").await.unwrap();
         Migrator::up(&connection, None).await.unwrap();
         let db = Database { connection };
@@ -68,7 +109,11 @@ async fn native_audio_reaches_pcm_with_auth_and_eof_retains_the_pinned_checkpoin
             remote, kind: ResourceKind::Item, item_id: "55508".into() });
         let requests = Arc::new(Mutex::new(Vec::new()));
         let recorded = requests.clone();
+        let (pending_tx, mut pending_rx) = tokio::sync::oneshot::channel();
+        let (closed_tx, closed_rx) = tokio::sync::oneshot::channel();
         let server = tokio::spawn(async move {
+            let mut pending_tx = Some(pending_tx);
+            let mut closed_tx = Some(closed_tx);
             loop {
                 let (mut socket, _) = http.accept().await.unwrap();
                 let (method, target, headers) = request(&mut socket).await;
@@ -94,6 +139,24 @@ async fn native_audio_reaches_pcm_with_auth_and_eof_retains_the_pinned_checkpoin
                         assert!(target.contains("AudioStreamIndex=1"));
                         assert!(target.contains("StartTimeTicks=72001230000"));
                         assert!(target.contains("EnableAutoStreamCopy=false"));
+                        assert!(headers.lines().any(|line| line.split_once(':').is_some_and(|(key, value)|
+                            key.eq_ignore_ascii_case("x-emby-token") && value.trim() == "synthetic-token")));
+                        if stop_before_headers {
+                            recorded.lock().unwrap().push((method.clone(), path.to_owned()));
+                            pending_tx.take().unwrap().send(()).unwrap();
+                            // No EOF/response/deadline is produced by the fixture:
+                            // only the client's Stop can close this open request.
+                            let mut byte = [0];
+                            match socket.read(&mut byte).await {
+                                Ok(0) => {},
+                                Err(error) if matches!(error.kind(),
+                                    std::io::ErrorKind::ConnectionReset | std::io::ErrorKind::ConnectionAborted) => {},
+                                _ => panic!("native request stayed open after Stop"),
+                            }
+                            closed_tx.take().unwrap().send(()).unwrap();
+                            continue;
+                        }
+                        tokio::time::sleep(header_delay).await;
                         AUDIO.to_vec()
                     },
                     ("DELETE", "/Videos/ActiveEncodings") => {
@@ -118,7 +181,10 @@ async fn native_audio_reaches_pcm_with_auth_and_eof_retains_the_pinned_checkpoin
         });
         let pcm = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let output = format!("tcp-connect:{}", pcm.local_addr().unwrap()).parse().unwrap();
-        let received = Arc::new(Mutex::new(Vec::new()));
+        let received = Arc::new(Mutex::new(PcmCapture {
+            prefix: Vec::with_capacity(PCM_PREFIX_LIMIT),
+            ..PcmCapture::default()
+        }));
         let collected = received.clone();
         let collector = tokio::spawn(async move {
             let (mut socket, _) = pcm.accept().await.unwrap();
@@ -126,9 +192,7 @@ async fn native_audio_reaches_pcm_with_auth_and_eof_retains_the_pinned_checkpoin
             loop {
                 let count = socket.read(&mut buffer).await.unwrap();
                 if count == 0 { break; }
-                let mut bytes = collected.lock().unwrap();
-                assert!(bytes.len() + count < 2_000_000);
-                bytes.extend_from_slice(&buffer[..count]);
+                collected.lock().unwrap().record(&buffer[..count]);
             }
         });
         let engine = Engine::with_config(PlayerConfig {
@@ -136,12 +200,58 @@ async fn native_audio_reaches_pcm_with_auth_and_eof_retains_the_pinned_checkpoin
         }).unwrap();
         let mut player = SourcePlayback::new(SourceResolver::new(db, "host-ci".into(), true));
         player.load(source, Duration::from_millis(7_200_123), true).unwrap();
+        if stop_before_headers {
+            loop {
+                player.poll(&engine);
+                assert_ne!(player.snapshot().phase, Phase::Failed, "native pending input failed");
+                if pending_rx.try_recv().is_ok() { break; }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            let transport = player.observation.as_ref().unwrap().transport.clone();
+            let session = player.observation.as_ref().unwrap().session.clone();
+            assert_eq!(transport.snapshot().terminal, TransportTerminal::Running);
+            let stopped = Instant::now();
+            player.stop();
+            tokio::time::timeout(Duration::from_secs(1), async {
+                closed_rx.await.expect("pending native HTTP fixture failed");
+                while !transport.snapshot().worker_exited
+                    || !session.snapshot().reader_released
+                    || !session.snapshot().decoder_joined
+                {
+                    tokio::task::yield_now().await;
+                }
+            }).await.expect("Stop did not cancel native HTTP within one second");
+            assert!(stopped.elapsed() < Duration::from_secs(1));
+            assert_eq!(transport.snapshot().terminal, TransportTerminal::Cancelled);
+            assert!(player.task.is_none());
+            assert_eq!(player.recovery.attempt, 0);
+            // Advance beyond all recovery delays/deadlines without waiting on
+            // a quiet interval that could miss a future automatic retry.
+            for seconds in [1, 3, 45, 60, 120] {
+                player.poll(&engine);
+                player.recover(stopped + Duration::from_secs(seconds));
+                assert!(player.task.is_none());
+                assert!(!player.recovery.active);
+            }
+            server.await.unwrap();
+            assert_eq!(requests.lock().unwrap().len(), 5);
+            drop(player);
+            drop(engine);
+            collector.await.unwrap();
+            let captured = received.lock().unwrap();
+            assert_eq!(captured.nonzero_samples, 0);
+            assert!(captured.prefix.len() < 2_000_000);
+            return;
+        }
         loop {
             player.poll(&engine);
             assert_ne!(player.snapshot().phase, Phase::Failed, "host audio failed");
+            if !header_delay.is_zero() && received.lock().unwrap().nonzero_samples == 0 {
+                assert_eq!(player.recovery.attempt, 0, "native cold headers triggered a premature retry");
+            }
             if player.snapshot().phase == Phase::Recovering
                 && player.snapshot().position.is_some()
-                && received.lock().unwrap().iter().any(|byte| *byte != 0)
+                && received.lock().unwrap().nonzero_samples != 0
                 && server.is_finished() { break; }
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
@@ -166,5 +276,9 @@ async fn native_audio_reaches_pcm_with_auth_and_eof_retains_the_pinned_checkpoin
         drop(player);
         drop(engine);
         collector.await.unwrap();
+        let captured = received.lock().unwrap();
+        assert_ne!(captured.nonzero_samples, 0);
+        assert!(captured.prefix.len() < 2_000_000);
+        assert!(captured.wire_bytes >= captured.prefix.len() as u64);
     }).await.expect("host MP3 fixture exceeded deadline");
 }

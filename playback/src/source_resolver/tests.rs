@@ -491,6 +491,46 @@ async fn saved_account_a_resolves_its_pin_even_with_account_b_at_the_same_url() 
 }
 
 #[tokio::test]
+async fn native_descriptor_extends_only_the_media_header_budget() {
+    bounded(async {
+        let db = database().await;
+        let http = Fixture::new().await;
+        let account = save(&db, &http.url(), "family", true).await;
+        let source = SourceHandle::Remote(source(&account));
+        let resolver = SourceResolver::new(db, DEVICE.into(), false);
+        let (resolved, ()) = tokio::join!(
+            resolver.resolve_playback(&source, &AudioSelection::Auto, 0),
+            async {
+                http.auth("family", "").await;
+                http.json("GET", ITEM, episode()).await.authenticated();
+                http.json("GET", "/Items/55508/PlaybackInfo", json!({
+                    "PlaySessionId":"session-budget", "MediaSources":[{
+                        "Id":"version-a", "RunTimeTicks":100_000_000_000_u64,
+                        "DefaultAudioStreamIndex":1, "MediaStreams":[
+                            {"Index":1, "Type":"Audio", "Codec":"aac"}
+                        ]
+                    }]
+                })).await.authenticated();
+            }
+        );
+        let descriptor = resolved.unwrap();
+        assert_eq!(descriptor.request.header_timeout, Duration::from_secs(60));
+        assert_eq!(descriptor.request.connect_timeout, Duration::from_secs(10));
+        assert_eq!(descriptor.request.read_timeout, Duration::from_secs(30));
+        assert!(!descriptor.request.follow_redirects);
+        assert!(descriptor.request.headers.get("x-emby-token").is_some_and(|v| v == TOKEN));
+        assert_eq!(descriptor.format_ext, "mp3");
+        let ((), request) = tokio::join!(
+            async { drop(descriptor); },
+            http.json("DELETE", "/Videos/ActiveEncodings", json!({}))
+        );
+        request.authenticated();
+        assert!(request.target.contains("PlaySessionId=session-budget"));
+        http.idle(4).await;
+    }).await;
+}
+
+#[tokio::test]
 async fn track_lookup_rereads_url_and_credentials_without_changing_the_handle() {
     bounded(async {
         let db = database().await;

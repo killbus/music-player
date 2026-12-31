@@ -419,6 +419,131 @@ async fn bridge_player() -> SourcePlayback<BridgeSession> {
     bridge_player_with_session().await
 }
 
+#[tokio::test]
+async fn decoder_eof_waits_for_input_release_before_recovery_and_stop_stays_immediate() {
+    use std::sync::{
+        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
+        Arc,
+    };
+    struct EndingSession {
+        frames: Arc<AtomicU64>,
+        released: Arc<AtomicBool>,
+        cancelled: Arc<AtomicUsize>,
+    }
+    impl SessionControl for EndingSession {
+        fn cancel(&self) {
+            self.cancelled.fetch_add(1, Ordering::SeqCst);
+        }
+        fn output(&self) -> rockbox_playback::StreamOutputSnapshot {
+            let mut output = BridgeSession.output();
+            output.frames = self.frames.load(Ordering::SeqCst);
+            output
+        }
+        fn phase(&self) -> rockbox_playback::StreamPhase {
+            rockbox_playback::StreamPhase::EndUnconfirmed
+        }
+        fn generation(&self) -> u64 {
+            7
+        }
+        fn input_released(&self) -> bool {
+            self.released.load(Ordering::SeqCst)
+        }
+        fn clean_end(&self) -> bool {
+            self.input_released() && self.output().frames > 0
+        }
+    }
+    // Real engine order is decoder_ended -> decoder/reader Drop -> decoder_joined.
+    // Exercise the gap with and without delivered PCM, then each terminal control.
+    for timeline in [
+        Timeline::Finite {
+            duration_ticks: 32_000_000,
+        },
+        Timeline::Unknown,
+    ] {
+        for initial_frames in [0, 44100] {
+            for terminal in 0..3 {
+                let mut player = bridge_player_with_session::<EndingSession>().await;
+                player
+                    .load(source("item"), Duration::from_millis(1200), false)
+                    .unwrap();
+                let request = player.coordinator.play().unwrap().unwrap();
+                let lease_released = Arc::new(AtomicUsize::new(0));
+                let mut descriptor = bridge_descriptor(None, lease_released.clone());
+                descriptor.start = StartPosition::RequestedOnly;
+                descriptor.capabilities.timeline = timeline;
+                let frames = Arc::new(AtomicU64::new(initial_frames));
+                let released = Arc::new(AtomicBool::new(false));
+                let cancelled = Arc::new(AtomicUsize::new(0));
+                assert!(player.sender.try_send((request, Ok(descriptor))).is_ok());
+                player.poll_with(|_| {
+                    Ok(EndingSession {
+                        frames: frames.clone(),
+                        released: released.clone(),
+                        cancelled: cancelled.clone(),
+                    })
+                });
+                let now = Instant::now();
+                for tick in [Duration::ZERO, Duration::from_millis(100)] {
+                    player.poll_with(|_| panic!("EOF teardown must not open another session"));
+                    player.recover(now + tick);
+                    assert_eq!(
+                        player.snapshot().phase,
+                        if initial_frames == 0 {
+                            Phase::Opening
+                        } else {
+                            Phase::Streaming
+                        }
+                    );
+                    assert_eq!(player.snapshot().generation, Some(7));
+                    assert_eq!(player.recovery.attempt, 0);
+                    assert!(player.error().is_none());
+                    assert!(player.task.is_none());
+                    assert_eq!(cancelled.load(Ordering::SeqCst), 0);
+                    assert_eq!(lease_released.load(Ordering::SeqCst), 0);
+                }
+                if terminal == 0 {
+                    let stopping = Instant::now();
+                    player.stop();
+                    assert!(stopping.elapsed() < Duration::from_secs(1));
+                    player.recover(now + Duration::from_secs(120));
+                    assert_eq!(player.snapshot().phase, Phase::Stopped);
+                    assert_eq!(player.recovery.attempt, 0);
+                    assert!(player.task.is_none());
+                    assert_eq!(cancelled.load(Ordering::SeqCst), 1);
+                } else {
+                    frames.store(if terminal == 1 { 44100 } else { 88200 }, Ordering::SeqCst);
+                    released.store(true, Ordering::SeqCst);
+                    player.poll_with(|_| panic!("release must not open another session"));
+                    player.recover(now + Duration::from_millis(200));
+                    if terminal == 1 && matches!(timeline, Timeline::Finite { .. }) {
+                        assert_eq!(player.snapshot().phase, Phase::Recovering);
+                        assert_eq!(player.recovery.attempt, 1);
+                        assert!(player
+                            .error()
+                            .unwrap()
+                            .contains("before the expected duration"));
+                    } else {
+                        assert_eq!(
+                            player.snapshot().phase,
+                            if matches!(timeline, Timeline::Finite { .. }) {
+                                Phase::Ended
+                            } else {
+                                Phase::EndUnconfirmed
+                            }
+                        );
+                        assert_eq!(player.recovery.attempt, 0);
+                        assert_eq!(cancelled.load(Ordering::SeqCst), 0);
+                    }
+                    player.stop();
+                }
+                assert_eq!(lease_released.load(Ordering::SeqCst), 1);
+                drop(player);
+                assert_eq!(lease_released.load(Ordering::SeqCst), 1);
+            }
+        }
+    }
+}
+
 async fn bridge_player_with_session<S: SessionControl>() -> SourcePlayback<S> {
     let resolver = playback().await.resolver.clone();
     let (sender, completed) = mpsc::channel(1);

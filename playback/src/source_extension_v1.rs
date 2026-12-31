@@ -174,6 +174,7 @@ fn invalid() -> ProviderError {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::time::Duration;
     use std::sync::{
         atomic::{AtomicUsize, Ordering},
         Arc,
@@ -247,6 +248,9 @@ mod tests {
         assert_eq!(result.format_ext, "flac");
         assert_eq!(result.request.headers["authorization"], "Bearer fixture");
         assert!(!result.request.follow_redirects);
+        assert_eq!(result.request.header_timeout, Duration::from_secs(15));
+        assert_eq!(result.request.connect_timeout, Duration::from_secs(10));
+        assert_eq!(result.request.read_timeout, Duration::from_secs(30));
         assert_eq!(result.capabilities.seek_policy, SeekPolicy::None);
         assert_eq!(result.capabilities.timeline, Timeline::Unknown);
         assert!(result.pin.is_none());
