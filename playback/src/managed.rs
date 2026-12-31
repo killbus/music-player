@@ -528,7 +528,8 @@ impl<K: Clone, S: SessionControl> Coordinator<K, S> {
             }
             StreamPhase::EndUnconfirmed if active.session.is_draining() => Phase::Draining,
             StreamPhase::EndUnconfirmed if active.ended(self.capabilities) => Phase::Ended,
-            StreamPhase::EndUnconfirmed => Phase::EndUnconfirmed,
+            // EOF can precede reader/decoder Drop. Teardown is not a short input.
+            StreamPhase::EndUnconfirmed if active.session.input_released() => Phase::EndUnconfirmed,
             _ if self
                 .position
                 .is_some_and(|p| p.generation == active.session.generation()) =>

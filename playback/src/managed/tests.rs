@@ -543,7 +543,8 @@ fn end_unconfirmed_releases_finished_input_without_revoking_output() {
     for _ in 0..3 {
         s.deliver(44100);
         c.observe();
-        assert_eq!(c.snapshot().phase, Phase::EndUnconfirmed);
+        assert_eq!(c.snapshot().phase, Phase::Streaming);
+        assert!(c.snapshot().is_playing());
     }
     assert!(events.lock().unwrap().is_empty());
     assert_eq!(
