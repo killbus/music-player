@@ -397,6 +397,9 @@ mod tests {
             .collect();
         assert_eq!(values, ["first", "second"]);
         assert!(!result.request.follow_redirects);
+        assert_eq!(result.request.header_timeout, Duration::from_secs(15));
+        assert_eq!(result.request.connect_timeout, Duration::from_secs(10));
+        assert_eq!(result.request.read_timeout, Duration::from_secs(30));
         assert_eq!(result.format_ext, "flac");
         assert_eq!(result.requested_offset_ms, u64::MAX);
         assert_eq!(

@@ -29,6 +29,9 @@ impl From<ResolvedAudio> for SourceDescriptor {
         let mut request = HttpRequest::new(url.into());
         request.headers = headers;
         request.follow_redirects = follow_redirects;
+        // Native Emby may wait for cold upstream media before sending headers.
+        // Connect/read timeouts and the host's recovery deadline stay independent.
+        request.header_timeout = std::time::Duration::from_secs(60);
         Self {
             request,
             format_ext: "mp3".into(),
